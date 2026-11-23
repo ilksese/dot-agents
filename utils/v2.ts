@@ -72,14 +72,6 @@ export function renderCommandText(template: string, args: string) {
   return value ? `${template}\n\n${value}` : template
 }
 
-export function fillEgoUrls(template: string, args: string) {
-  const figma = args.match(/https?:\/\/[^\s]*figma[^\s]*/i)?.[0]
-  const local = args.match(/https?:\/\/(?:localhost|127\.0\.0\.1)[^\s]*/i)?.[0]
-  return template
-    .replace(/<figma-url>\s*<\/figma-url>/, figma ? `<figma-url>\n${figma}\n</figma-url>` : "")
-    .replace(/<browser-url>\s*<\/browser-url>/, local ? `<browser-url>\n${local}\n</browser-url>` : "")
-}
-
 export function aisdkPackage(npmPackage: string) {
   return npmPackage.startsWith("aisdk:") ? npmPackage : `aisdk:${npmPackage}`
 }

@@ -1,5 +1,5 @@
 import type { CommandConfig } from "@opencode/types"
-import { fillEgoUrls, parseModelRef, renderCommandText } from "./v2.js"
+import { parseModelRef, renderCommandText } from "./v2.js"
 
 type Prompt = { text?: string; [key: string]: unknown }
 
@@ -76,8 +76,7 @@ export async function registerLoadedCommands(
 
 async function runCommand(ctx: CommandHost, name: string, command: CommandConfig, input: CommandInvocation) {
   const args = input.prompt.text ?? ""
-  let text = renderCommandText(command.template, args)
-  if (name === "seamaid:ego-test-ui") text = fillEgoUrls(text, args)
+  const text = renderCommandText(command.template, args)
   const model = command.model ? parseModelRef(command.model) : undefined
 
   if (command.subagent) {
