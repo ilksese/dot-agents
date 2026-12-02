@@ -1,6 +1,6 @@
 ---
 name: react-performance-guide
-description: "Diagnose and fix React rendering performance and component composition using the parent vs owner distinction, slotted components, and update alignment before reaching for memo. Use this skill whenever the user mentions React re-renders, unnecessary renders, memo, useMemo, useCallback, prop drilling, children as slots, composition, lifting content, state placed too high, a slow or laggy React UI, React DevTools highlight updates, or asks why a child re-renders when its parent state changes. Also use it when restructuring React components so data flow is easier to follow, even if the user never says performance."
+description: "Diagnose and fix React rendering performance and component composition using the parent vs owner distinction, slotted components, and update alignment before reaching for memo. Use this skill whenever the user mentions React re-renders, unnecessary renders, derived state synchronized in useEffect or useLayoutEffect, memo, useMemo, useCallback, prop drilling, children as slots, composition, lifting content, state placed too high, a slow or laggy React UI, React DevTools highlight updates, or asks why a child re-renders when its parent state changes. Also use it when restructuring React components so data flow is easier to follow, even if the user never says performance."
 ---
 
 # React performance guide
@@ -19,6 +19,7 @@ Read [references/model.md](references/model.md) when the diagnosis needs the pre
 Use the workflow below for function-component React (including Next.js client components) when the task is about:
 
 - a component re-rendering more than the changed data requires
+- `useEffect` or `useLayoutEffect` synchronizing redundant derived state
 - state living above UI that does not read it
 - props passed through components that do not use them
 - whether `memo`, `useMemo`, or `useCallback` is the right fix
@@ -36,6 +37,7 @@ Server Components change where `children` is created, but the owner rule still h
 
 1. Name the state update, not the component that "feels slow".
    Which state changes, how often, and which visible UI actually reads it?
+   If the update only copies a derived value into state, [derive it during render](#derive-values-during-render) before analyzing update boundaries.
 2. Separate the two trees for the nodes involved. Write this down before editing.
    - Parent: the component or element this node is nested inside. This is the React DevTools Components tree and, roughly, the DOM.
    - Owner: the component whose render created this element. This is what you see in the source. Props come from owners. Owner-updates cascade down the owner tree.
@@ -56,6 +58,68 @@ Server Components change where `children` is created, but the owner rule still h
 7. Verify with the running app or a render trace, not by inspection alone.
    Trigger the state update and confirm the expensive or unrelated component does not render. React DevTools "Highlight updates" or a temporary render log is enough. Remove the log.
 8. Only then consider `memo`.
+
+## Derive values during render
+
+If current props and state fully determine a value, compute it during render instead of storing a second copy. Do not use `useEffect` or `useLayoutEffect` to synchronously derive a value and write it into state. When the derived value changes, the setter adds another render after the first commit. `useLayoutEffect` can hide the stale value before paint, but the extra work still blocks paint.
+
+Use a plain calculation by default; cache an expensive pure calculation with `useMemo` only when measurement justifies it. Keep independent state, such as the ID the user selected, and derive the matching object from the current data. This rule does not prohibit Effects that synchronize with external systems or `useLayoutEffect` that measures the DOM before paint: those results are not derivable from props and state alone.
+
+**Derived value — bad:** `fullName` duplicates two props.
+
+```jsx
+import { useEffect, useState } from "react"
+
+/** Displays a person's full name. */
+function NameLabel({ firstName, lastName }) {
+  const [fullName, setFullName] = useState("")
+
+  useEffect(() => {
+    setFullName(`${firstName} ${lastName}`)
+  }, [firstName, lastName])
+
+  return <span>{fullName}</span>
+}
+```
+
+**Derived value — good:** Calculate it from the current props.
+
+```jsx
+/** Displays a person's full name. */
+function NameLabel({ firstName, lastName }) {
+  const fullName = `${firstName} ${lastName}`
+  return <span>{fullName}</span>
+}
+```
+
+**Derived state — bad:** `selectedItem` duplicates the result of looking up `selectedId` in `items`.
+
+```jsx
+import { useLayoutEffect, useState } from "react"
+
+/** Displays the item matching the selected ID, if present. */
+function SelectedItemLabel({ items, selectedId }) {
+  const [selectedItem, setSelectedItem] = useState(null)
+
+  useLayoutEffect(() => {
+    setSelectedItem(items.find((item) => item.id === selectedId) ?? null)
+  }, [items, selectedId])
+
+  return <span>{selectedItem?.name ?? "No selection"}</span>
+}
+```
+
+**Derived state — good:** Look up the item during render so changes to either input are reflected without a follow-up update.
+
+```jsx
+/** Displays the item matching the selected ID, if present. */
+function SelectedItemLabel({ items, selectedId }) {
+  const selectedItem = items.find((item) => item.id === selectedId) ?? null
+  return <span>{selectedItem?.name ?? "No selection"}</span>
+}
+```
+
+Verify by changing each source input and checking that the next commit shows the correct value without an Effect-triggered follow-up. See React's [You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect) and [`set-state-in-effect`](https://react.dev/reference/eslint-plugin-react-hooks/lints/set-state-in-effect).
 
 ## Choosing the fix
 
