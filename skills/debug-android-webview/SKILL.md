@@ -1,148 +1,170 @@
 ---
 name: debug-android-webview
-description: Use when debugging WebView pages in Android emulator, especially for investigating blank pages, JavaScript errors, or compatibility issues on old WebView versions (e.g., Chrome 37 on Android 5.0)
+description: Debug Android WebView pages over CDP, and load emulator Chrome pages that a host proxy rejects. Use for blank pages, JavaScript errors, Chrome 37, or ERR_CONNECTION_CLOSED / HTTP 502 in emulator Chrome.
 ---
 
 # Debug Android WebView via CDP
 
-## Overview
+Use `scripts/cdp.mjs` beside this file. It discovers the WebView debug socket, forwards it, and talks CDP. One-shot commands close the page socket before they exit. `serve` is the only long-lived inspector.
 
-Connect Android emulator's WebView to Chrome DevTools Protocol (CDP) for full debugging — console, network, DOM, runtime. Works with any app that uses WebView (Via, Chrome, WebView-based apps).
+State stays in `/tmp/webview-debug`. Do not install packages into the project being debugged. The helper needs Node 22+ on the host.
 
-**IMPORTANT:** All temporary dependencies (e.g., `ws` npm package) must be installed in the system temp directory (`/tmp/`), never in the project workspace.
+## Before attach
 
-## Prerequisites
+Confirm an adb device is online and the app process is running. The app must have called `WebView.setWebContentsDebuggingEnabled(true)`. That switch is static and applies to every WebView in the process. The manifest `debuggable` flag does not turn it on.
 
-- Android emulator running with target app installed
-- App must have `WebView.setWebContentsDebuggingEnabled(true)` enabled (or use a browser that enables it, like Via)
-
-## Workflow
-
-### 1. Start Emulator and Launch App
+Done when `adb devices` shows the target as `device` and the app process exists. If no device is online, start the emulator, launch the app, then attach:
 
 ```bash
 emulator -avd <avd-name> -no-snapshot &
 adb shell am start -n <package>/<activity> -d "<url>"
 ```
 
-### 2. Find WebView Debug Socket
+## 1. Attach
+
+`SKILL_DIR` is the directory containing this file.
 
 ```bash
-adb shell cat /proc/net/unix | grep webview
-# → @webview_devtools_remote_<pid>
+node "$SKILL_DIR/scripts/cdp.mjs" attach --package <package>
 ```
 
-### 3. Forward Port
+Add `--serial` when more than one device is online. Add `--url <substring>` when more than one page is listed. Add `--socket <name>` only when attach prints several sockets.
+
+Done when the command exits 0 and prints `url` plus `pageId`. A later attach reuses the forward when that page id is still in `http://127.0.0.1:9222/json`. `--fresh`, or `reattach`, discovers again.
+
+The socket name comes from `/proc/net/unix`. The helper strips the leading `@` before `adb forward`. Do not reconstruct the name with `ps`.
+
+Chrome for Android is not a WebView. Pass `--package com.android.chrome`. The helper then forwards `chrome_devtools_remote` instead of `webview_devtools_remote_<pid>`.
+
+## 2. Read the page
 
 ```bash
-adb forward --remove tcp:9222 2>/dev/null
-adb forward tcp:9222 "localabstract:webview_devtools_remote_$(adb shell ps | grep <package> | awk '{print $2}')"
+node "$SKILL_DIR/scripts/cdp.mjs" page
+node "$SKILL_DIR/scripts/cdp.mjs" eval 'document.body ? document.body.innerHTML.slice(0, 5000) : ""'
 ```
 
-### 4. Verify Connection
+`page` returns `readyState`, `href`, and `title`. Read that before pulling HTML.
+
+Done when the command prints a value and exits. The page socket is free after that. Repeat `page` or `eval` on the same page. They reuse a live forward.
+
+## 3. Hold a console session
+
+Start `serve` when you need console messages that happen between commands, or you will evaluate many times on the same page. Otherwise stay on step 2.
 
 ```bash
-curl -s http://localhost:9222/json
+node "$SKILL_DIR/scripts/cdp.mjs" serve
+curl -s http://127.0.0.1:9333/status
+curl -s http://127.0.0.1:9333/page
+curl -s http://127.0.0.1:9333/console
+curl -s -X POST http://127.0.0.1:9333/eval --data 'document.title'
+curl -s -X POST http://127.0.0.1:9333/reattach
+node "$SKILL_DIR/scripts/cdp.mjs" stop
 ```
 
-Returns JSON list of debuggable pages with `id`, `title`, `url`, `webSocketDebuggerUrl`.
+`serve` binds `127.0.0.1:9333` only. It owns the one page socket and buffers `Console.messageAdded` from the moment it attaches. Messages from before that are gone.
 
-### 5. Connect CDP via WebSocket
+Done when `GET /status` returns `"ok": true`. While it is running, do not open a DevTools window and do not run `page` or `eval`. Those need the same exclusive socket.
+
+`POST /reattach` rediscovers the socket and attaches again. It does not restart the app.
+
+## Emulator Chrome cannot open the site
+
+Use this when `page` shows `chrome-error://` with `ERR_CONNECTION_CLOSED` or `HTTP ERROR 502`, and the host can already fetch that URL through a local HTTP proxy.
+
+The proxy accepts a client on `127.0.0.1` and closes the same tunnel when the client is the emulator. Do not point Chrome or `emulator -http-proxy` at `10.0.2.2:<proxy-port>`. Give Chrome a forwarder that dials the proxy from localhost.
+
+1. Confirm the upstream proxy. `curl -x http://127.0.0.1:<proxy-port>` must return the real page, not an error page. Done when that response contains the expected title.
+
+2. Start the forwarder. It listens on `127.0.0.1:18081` and dials `127.0.0.1:<proxy-port>`:
 
 ```bash
-# Install ws in temp dir (do NOT pollute project workspace)
-mkdir -p /tmp/webview-debug && cd /tmp/webview-debug && npm init -y --silent 2>/dev/null && npm install ws --silent 2>&1 | tail -1
-
-# Connect and evaluate JavaScript
-node -e "
-const WebSocket = require('/tmp/webview-debug/node_modules/ws');
-const ws = new WebSocket('ws://localhost:9222/devtools/page/<pageId>');
-ws.on('open', () => {
-  ws.send(JSON.stringify({id:1, method:'Runtime.evaluate', params:{expression:'document.documentElement.outerHTML'}}));
-  ws.send(JSON.stringify({id:2, method:'Console.enable', params:{}}));
-});
-ws.on('message', (data) => {
-  const j = JSON.parse(data.toString());
-  if (j.method === 'Console.messageAdded') {
-    console.log('CONSOLE', j.params.message.level + ':', j.params.message.text);
-  } else if (j.id === 1) {
-    console.log(j.result?.result?.value);
-  }
-});
-"
+node "$SKILL_DIR/scripts/proxy-forward.mjs" start --upstream <proxy-port>
 ```
 
-### 6. Open DevTools Frontend in Chrome
+Done when it prints `"ok": true`. Leave it running. The next navigation fails when this process stops.
+
+3. Point Chrome at the forwarder. On a userdebug image, Chrome reads `/data/local/tmp/chrome-command-line`. `/proc/<pid>/cmdline` does not show these switches; logcat `cr_CommandLine` does.
 
 ```bash
-# Get the devtoolsFrontendUrl from /json output
-PAGE_ID=$(curl -s http://localhost:9222/json | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['id'])")
-open "http://chrome-devtools-frontend.appspot.com/serve_rev/@180870/devtools.html?ws=localhost:9222/devtools/page/$PAGE_ID"
+adb shell 'echo "chrome --proxy-server=http://10.0.2.2:18081 --disable-quic --disable-http2 --disable-http3" > /data/local/tmp/chrome-command-line && chmod 644 /data/local/tmp/chrome-command-line && chcon u:object_r:system_file:s0 /data/local/tmp/chrome-command-line'
+adb shell am force-stop com.android.chrome
+adb shell am start -a android.intent.action.VIEW -d "<url>" -p com.android.chrome
 ```
 
-## Common CDP Commands
+`--disable-quic` and `--disable-http2` keep Chrome on the HTTP proxy tunnel. Done when `adb logcat -d | rg cr_CommandLine` shows `10.0.2.2:18081`.
 
-| Purpose          | Method              | Expression                                  |
-| ---------------- | ------------------- | ------------------------------------------- |
-| Get HTML         | `Runtime.evaluate`  | `document.documentElement.outerHTML`        |
-| Get body         | `Runtime.evaluate`  | `document.body.innerHTML.substring(0,5000)` |
-| Check readyState | `Runtime.evaluate`  | `document.readyState`                       |
-| Get location     | `Runtime.evaluate`  | `window.location.href`                      |
-| Get title        | `Runtime.evaluate`  | `document.title`                            |
-| Get UA           | `Runtime.evaluate`  | `window.navigator.userAgent`                |
-| Enable console   | `Console.enable`    | -                                           |
-| Enable network   | `Network.enable`    | -                                           |
-| Check version    | GET `/json/version` | -                                           |
-
-## Troubleshooting
-
-### "Target is being inspected"
-
-The page is already attached to another debugger. Close and reopen the app:
+4. Read the page with the helper:
 
 ```bash
-adb shell am force-stop <package>
-# wait a moment, then relaunch
+node "$SKILL_DIR/scripts/cdp.mjs" attach --package com.android.chrome --url <host> --fresh
+node "$SKILL_DIR/scripts/cdp.mjs" page
 ```
 
-### "No space left on device"
+Done when `href` is the requested site and `title` is the real page title. `chrome-error://` means the forwarder is down or Chrome is still aimed at the upstream port.
 
-Emulator disk full. Clean up:
+## Human frontend
+
+Open the frontend only while `serve` is stopped and no `page` or `eval` is in flight. Use `devtoolsFrontendUrl` from the attach output. That URL is the frontend paired with this WebView. On Chrome 37, a current `chrome://inspect` frontend speaks a newer protocol than the page.
+
+## Already inspected
+
+Another client owns the page socket. Release the local holder first:
+
+1. `node "$SKILL_DIR/scripts/cdp.mjs" stop`
+2. Close a DevTools tab whose websocket is `127.0.0.1:9222`.
+3. Run `status`. Attach again when `forwardHealthy` is true, or `reattach` when it is not.
+
+Restart the app only after the user accepts losing the current page. `am force-stop` changes the pid, drops the socket, and destroys the page you are inspecting.
+
+## Session release
+
+Run this when debugging is finished. Stop holders before deleting their pidfiles. Leave the emulator running unless the user asked to shut it down.
+
+1. Release the page inspector:
+
+```bash
+node "$SKILL_DIR/scripts/cdp.mjs" stop
+```
+
+2. If this session wrote `/data/local/tmp/chrome-command-line` with `10.0.2.2:18081`, remove that file and stop Chrome. A running Chrome keeps the proxy switch until the process exits, and the next launch reads the file again.
+
+```bash
+adb shell 'grep -q 10.0.2.2:18081 /data/local/tmp/chrome-command-line 2>/dev/null && rm -f /data/local/tmp/chrome-command-line && am force-stop com.android.chrome'
+```
+
+Skip this step when that file is absent or does not mention `10.0.2.2:18081`.
+
+3. Stop the forwarder, then drop the host forward and the state directory:
+
+```bash
+node "$SKILL_DIR/scripts/proxy-forward.mjs" stop
+adb forward --remove tcp:9222
+rm -rf /tmp/webview-debug
+```
+
+Done when all of these are true:
+
+- `lsof -nP -iTCP:9333 -sTCP:LISTEN` and `lsof -nP -iTCP:18081 -sTCP:LISTEN` print nothing
+- `adb forward --list` has no `tcp:9222`
+- `/data/local/tmp/chrome-command-line` is absent, or does not contain `10.0.2.2:18081`
+- `/tmp/webview-debug` is gone
+- `adb devices` still lists the emulator, unless the user asked to shut it down
+
+## Version
+
+```bash
+adb shell dumpsys package com.android.webview | grep versionName
+curl -s http://127.0.0.1:9222/json/version
+```
+
+Chrome 37 is the old-page-socket case this helper targets. Use the page socket from attach. Do not switch the client to a browser-level CDP attach.
+
+## Emulator disk full
+
+If adb reports no space left on the device, free host caches that the emulator image is using, then retry attach:
 
 ```bash
 brew cleanup --prune=all
 pnpm store prune
-rm -rf ~/Library/Caches/CocoaPods/*
-rm -rf ~/Library/Developer/Xcode/DerivedData/*
-```
-
-### WebSocket connects but no response
-
-The page might be in a broken state (e.g., JavaScript context not initialized). Wait for page to fully load before sending commands.
-
-### `chrome://inspect` doesn't show WebView
-
-Modern Chrome DevTools may not be compatible with old WebView CDP protocol versions. Always use the `devtoolsFrontendUrl` from `/json` response instead.
-
-## Cleanup
-
-```bash
-adb emu kill
-adb forward --remove-all
-rm -rf /tmp/webview-debug
-```
-
-## Version Info
-
-Check WebView version:
-
-```bash
-adb shell dumpsys package com.android.webview | grep versionName
-# → versionName=37 (8789838-arm64)
-```
-
-Check CDP version and UA:
-
-```bash
-curl -s http://localhost:9222/json/version
+rm -rf ~/Library/Caches/CocoaPods/* ~/Library/Developer/Xcode/DerivedData/*
 ```
