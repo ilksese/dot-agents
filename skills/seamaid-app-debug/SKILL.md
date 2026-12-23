@@ -1,6 +1,6 @@
 ---
 name: seamaid-app-debug
-description: 调试 ksante-web、chogath-web、smolder-web 或 kassadin-web 的 Android App 时使用。
+description: 用于 ksante-web、chogath-web、smolder-web、kassadin-web 的 Android App 静态包与 WebView 调试。当用户提到构建静态包、生成或应用静态资源包到 App、安装本地 WebBundle、替换或恢复 APK 内置底包、模拟器 adb 调试、WebView CDP 排查页面空白、导航或请求问题时使用。
 ---
 
 # Seamaid App Debug
@@ -59,6 +59,25 @@ pnpm run static-export:release
 ```
 
 构建完成后再次确认 `static-export/dist/index.html`、`index.txt` 和 `manifest.txt` 均存在。构建失败时停止调试流程，保留构建错误和目标环境信息。
+
+## 本地构建与静态预览
+
+调试时可跳过发布门禁，复用当前工作区配置快速构建并替换 `static-export/dist`。默认目标环境为 `beta`，可通过第一个参数或 `--env` 指定 `prod`：
+
+```bash
+PROJECT_ROOT="${PROJECT_ROOT:-$PWD}" "$SKILL_DIR/scripts/build-static.sh"
+PROJECT_ROOT="${PROJECT_ROOT:-$PWD}" "$SKILL_DIR/scripts/build-static.sh" prod
+```
+
+首次使用或切换环境前，先按上一节生成目标环境配置。
+
+构建完成后可启动本地静态预览：
+
+```bash
+PROJECT_ROOT="${PROJECT_ROOT:-$PWD}" node "$SKILL_DIR/scripts/serve-app-preview.mjs" --port 4178
+```
+
+可通过 `--dir` 指定其他静态目录，通过 `--host`、`--port` 覆盖默认监听地址。脚本复用项目 `static-export/lib/config.mjs` 的 `outputDir` 和 `static-export/scripts/serve.mjs` 的动态路由回退规则。
 
 ## 本地静态包安装
 
